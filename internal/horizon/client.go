@@ -80,7 +80,7 @@ const (
 )
 
 // ParseNetwork reads an operator's choice of network: "pubnet" (also
-// "public" or "mainnet"), "testnet", or either network's full passphrase.
+// "public" or "mainnet"), "testnet", or a literal Stellar passphrase.
 func ParseNetwork(name string) (Network, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "pubnet", "public", "mainnet", strings.ToLower(string(PublicNet)):
@@ -88,17 +88,45 @@ func ParseNetwork(name string) (Network, error) {
 	case "testnet", strings.ToLower(string(TestNet)):
 		return TestNet, nil
 	default:
-		return "", fmt.Errorf("%w: %q is not pubnet or testnet", ErrUnknownNetwork, name)
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\r\n\t") {
+			return "", fmt.Errorf("%w: invalid network passphrase", ErrUnknownNetwork)
+		}
+		return Network(name), nil
 	}
 }
 
 // DefaultURLFor is the SDF Horizon instance serving n: testnet's for TestNet,
-// pubnet's otherwise.
+// pubnet's for PublicNet. Private networks have no implicit endpoint.
 func DefaultURLFor(n Network) string {
 	if n == TestNet {
 		return DefaultTestnetURL
 	}
-	return DefaultURL
+	if n == PublicNet {
+		return DefaultURL
+	}
+	return ""
+}
+
+// VerifyPassphrase checks every candidate before a private scan can fail over
+// to it. The passphrase is read from Horizon, never sent in a request.
+func (c *Client) VerifyPassphrase(ctx context.Context, want Network) error {
+	urls := c.BaseURLs
+	if len(urls) == 0 {
+		urls = []string{c.BaseURL}
+	}
+	for _, base := range urls {
+		client := &Client{BaseURL: strings.TrimRight(base, "/"), HTTP: c.HTTP, UserAgent: c.UserAgent}
+		var root struct {
+			Passphrase Network `json:"network_passphrase"`
+		}
+		if err := client.get(ctx, "/", &root); err != nil {
+			return fmt.Errorf("read Horizon root: %w", err)
+		}
+		if root.Passphrase != want {
+			return fmt.Errorf("%w: network_passphrase at %s does not match the declared network", ErrUnknownNetwork, base)
+		}
+	}
+	return nil
 }
 
 // NetworkFor names the network a Horizon base URL serves.
@@ -226,9 +254,15 @@ type AssetStat struct {
 	ContractID  string `json:"contract_id"`
 	Flags       Flags  `json:"flags"`
 	Accounts    struct {
-		Authorized   int `json:"authorized"`
-		Unauthorized int `json:"unauthorized"`
+		Authorized                      int `json:"authorized"`
+		AuthorizedToMaintainLiabilities int `json:"authorized_to_maintain_liabilities"`
+		Unauthorized                    int `json:"unauthorized"`
 	} `json:"accounts"`
+	Balances struct {
+		Authorized                      string `json:"authorized"`
+		AuthorizedToMaintainLiabilities string `json:"authorized_to_maintain_liabilities"`
+		Unauthorized                    string `json:"unauthorized"`
+	} `json:"balances"`
 	Links struct {
 		Toml struct {
 			Href string `json:"href"`
@@ -393,7 +427,9 @@ type Client struct {
 	BaseURLs []string
 	// LastURL is the last URL that successfully answered a request, for
 	// evidence attribution. It is updated after each successful fetch.
+	// Concurrent scans share a Client, so writes are guarded by lastURLMu.
 	LastURL   string
+	lastURLMu sync.Mutex
 	HTTP      *http.Client
 	UserAgent string
 	// MaxRetryAfter caps how long the client waits on HTTP 429 before failing
@@ -774,9 +810,9 @@ func (c *Client) getWithLedger(ctx context.Context, path string, out any) (int64
 		}
 		_ = resp.Body.Close()
 		// Record the URL that answered for evidence attribution.
-		c.mu.Lock()
+		c.lastURLMu.Lock()
 		c.LastURL = baseURL
-		c.mu.Unlock()
+		c.lastURLMu.Unlock()
 		return ledgerSeq, nil
 	}
 

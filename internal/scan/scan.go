@@ -260,11 +260,13 @@ type Scanner struct {
 //
 // Ledger lookups are deliberately NOT covered here. See NewWithOptions.
 type Options struct {
-	// ReputationDirectoryTTL and ReputationBlocklistTTL bound how long a
-	// curated StellarExpert answer may be reused, measured from the fetch that
-	// produced it. A zero TTL disables caching of that source.
+	// ReputationDirectoryTTL, ReputationBlocklistTTL and ReputationAssetTTL
+	// bound how long a curated StellarExpert answer may be reused, measured
+	// from the fetch that produced it. A zero TTL disables caching of that
+	// source.
 	ReputationDirectoryTTL time.Duration
 	ReputationBlocklistTTL time.Duration
+	ReputationAssetTTL     time.Duration
 
 	// NoReputationCache disables the reputation cache outright: every scan
 	// re-fetches both curated sources. Use it when a stale answer would be
@@ -285,6 +287,7 @@ func DefaultOptions() Options {
 	return Options{
 		ReputationDirectoryTTL: stellarexpert.DefaultDirectoryTTL,
 		ReputationBlocklistTTL: stellarexpert.DefaultBlocklistTTL,
+		ReputationAssetTTL:     stellarexpert.DefaultAssetTTL,
 		AssetListTTL:           assetlist.DefaultTTL,
 	}
 }
@@ -348,9 +351,11 @@ func expertOptions(opts Options) stellarexpert.Options {
 	o := stellarexpert.DefaultOptions()
 	o.DirectoryTTL = opts.ReputationDirectoryTTL
 	o.BlocklistTTL = opts.ReputationBlocklistTTL
+	o.AssetTTL = opts.ReputationAssetTTL
 	if opts.NoReputationCache {
 		o.DirectoryTTL = 0
 		o.BlocklistTTL = 0
+		o.AssetTTL = 0
 	}
 	return o
 }
@@ -431,6 +436,15 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 	network, err := s.resolveNetwork()
 	if err != nil {
 		return nil, err
+	}
+	private := network != horizon.PublicNet && network != horizon.TestNet
+	if private {
+		rootCtx, cancel := context.WithTimeout(ctx, s.fetchTimeout())
+		err := s.Horizon.VerifyPassphrase(rootCtx, network)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("scan: verify private Horizon: %w", err)
+		}
 	}
 	sub := &mechanics.Subject{
 		Asset:      a,
@@ -583,7 +597,9 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 				tomlDoc = doc
 			}
 		}()
+	}
 
+	if !private && domain != "" {
 		blockedURL = s.Expert.BlockedDomainURL(domain)
 		wg.Add(1)
 		go func() {
@@ -608,46 +624,55 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 		}()
 	}
 
-	dirURL = s.Expert.DirectoryURL(a.Issuer)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		dirCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		attempted := s.now()
-		entry, err := s.Expert.Directory(dirCtx, a.Issuer)
-		dirAttAt = attempted
-		if err != nil {
-			dirErr = sep1.CanonicalFailure(err)
-		} else {
-			dirVal = entry
-			// As above: the directory answer's own fetch time, not this scan's.
-			dirFetchedAt = entry.FetchedAt
-		}
-	}()
+	if !private {
+		dirURL = s.Expert.DirectoryURL(a.Issuer)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dirCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			attempted := s.now()
+			entry, err := s.Expert.Directory(dirCtx, a.Issuer)
+			dirAttAt = attempted
+			if err != nil {
+				dirErr = sep1.CanonicalFailure(err)
+			} else {
+				dirVal = entry
+				// As above: the directory answer's own fetch time, not this scan's.
+				dirFetchedAt = entry.FetchedAt
+			}
+		}()
 
-	// The asset endpoint is keyed on the asset itself, so it is always asked —
-	// unlike the domain-keyed lookups above, which need a home_domain. It runs
-	// with the rest of the concurrent group so that a slow or dead
-	// StellarExpert cannot serialise another fetch's timeout onto the scan.
-	expertAssetURL = s.Expert.AssetURLForNetwork(a.Code, a.Issuer, string(network))
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		expertAssetAttemptedAt = s.now()
-		expertCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		expertAsset, err := s.Expert.Asset(expertCtx, a.Code, a.Issuer, string(network))
-		if err != nil {
-			// The drop is recorded and the scan moves on: this source is
-			// best-effort evidence, never a reason to fail a scan.
-			expertAssetErr = sep1.CanonicalFailure(err)
-			return
-		}
-		expertAssetVal = expertAsset
-		expertAssetFetchedAt = s.now()
-	}()
+		// The asset endpoint is keyed on the asset itself, so it is always asked —
+		// unlike the domain-keyed lookups above, which need a home_domain. It runs
+		// with the rest of the concurrent group so that a slow or dead
+		// StellarExpert cannot serialise another fetch's timeout onto the scan.
+		expertAssetURL = s.Expert.AssetURLForNetwork(a.Code, a.Issuer, string(network))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			expertAssetAttemptedAt = s.now()
+			expertCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			answer, err := s.Expert.AssetAnswer(expertCtx, a.Code, a.Issuer, string(network))
+			if err != nil {
+				// The drop is recorded and the scan moves on: this source is
+				// best-effort evidence, never a reason to fail a scan.
+				expertAssetErr = sep1.CanonicalFailure(err)
+				return
+			}
+			expertAssetVal = answer.Value
+			// A cache hit keeps the original fetch time so evidence does not claim
+			// false freshness. A fresh fetch is stamped with the scanner's clock,
+			// matching the attempt time recorded above.
+			if answer.FromCache {
+				expertAssetFetchedAt = answer.FetchedAt
+			} else {
+				expertAssetFetchedAt = s.now()
+			}
+		}()
 
+	}
 	wg.Wait()
 
 	sub.SACAddress = sacAddr
@@ -678,6 +703,11 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 	// returned.
 	if tomlDoc != nil && tomlDoc.LinkedCurrencies(a.Code, a.Issuer) > 0 && !tomlDoc.Claims(a.Code, a.Issuer) {
 		sub.TomlLinked = s.Toml.ResolveLinked(ctx, tomlDoc, a.Code, a.Issuer)
+	}
+
+	if private {
+		sub.ReputationSkipped = "Public reputation sources are not applicable to this private network."
+		return sub, nil
 	}
 
 	if domain != "" {
