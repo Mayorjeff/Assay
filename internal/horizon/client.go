@@ -435,8 +435,6 @@ type Client struct {
 	// MaxRetryAfter caps how long the client waits on HTTP 429 before failing
 	// fast or moving to the next endpoint. Zero uses DefaultMaxRetryAfter.
 	MaxRetryAfter time.Duration
-
-	mu sync.Mutex
 }
 
 // New returns a Client for the given Horizon base URL, defaulting to pubnet.
